@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+# Prepares a fresh Amp orb to test and check Jido Eval. Safe to run again.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+# Matches the quality lane of the shared Jido CI workflow (OTP 29, Elixir 1.20).
+otp_version=29.2.1
+otp_sha256=b13ca3289953306d8e1969144502fa97e92c87c9d72b0d8401730206be7fcadb
+elixir_version=1.20.5
+elixir_sha256=f424d6f0bb710a1d4898f2645d8ad6cab3f5eab8d71848c0dda2579d3a8e8a06
+
+otp_dir=/opt/erlang/OTP-$otp_version
+elixir_dir=/opt/elixir/$elixir_version
+
+step() {
+  local label=$1 start=$SECONDS
+  shift
+  echo "==> $label"
+  "$@"
+  echo "    $label: $((SECONDS - start))s"
+}
+
+download() {
+  curl -fsSL --compressed --retry 3 --connect-timeout 20 --max-time 300 \
+    -o "$tmp/$2" "https://builds.hex.pm/builds/$1"
+  echo "$3  $tmp/$2" | sha256sum -c --quiet -
+}
+
+# Both installers unpack into a temporary directory first, so a failed download or
+# unpack leaves no partial toolchain behind.
+install_erlang() {
+  [ ! -x "$otp_dir/bin/erl" ] || return 0
+  download "otp/ubuntu-22.04/OTP-$otp_version.tar.gz" otp.tar.gz "$otp_sha256"
+  tar -xzf "$tmp/otp.tar.gz" -C "$tmp"
+  sudo mkdir -p /opt/erlang
+  sudo rm -rf "$otp_dir"
+  sudo mv "$tmp/OTP-$otp_version" "$otp_dir"
+  # Install creates bin/erl with the final path, so a failed run is retried.
+  "$otp_dir/Install" -minimal "$otp_dir" >/dev/null
+}
+
+install_elixir() {
+  [ ! -x "$elixir_dir/bin/mix" ] || return 0
+  download "elixir/v$elixir_version-otp-${otp_version%%.*}.zip" elixir.zip "$elixir_sha256"
+  unzip -q "$tmp/elixir.zip" -d "$tmp/elixir"
+  sudo mkdir -p /opt/elixir
+  sudo rm -rf "$elixir_dir"
+  sudo mv "$tmp/elixir" "$elixir_dir"
+}
+
+# /usr/local/bin is on PATH for every shell and service, so no profile changes are needed.
+link_tools() {
+  sudo ln -sfn "$otp_dir"/bin/{erl,erlc,epmd,escript,dialyzer} "$elixir_dir"/bin/{elixir,elixirc,iex,mix} /usr/local/bin/
+}
+
+install_build_tools() {
+  mix local.hex --if-missing --force
+  mix local.rebar --if-missing --force
+}
+
+# A dependency failure stops setup. A failure in this repository's own code only
+# warns, so a broken commit still gets an orb that can fix it.
+compile() {
+  MIX_ENV=$1 mix deps.compile
+  MIX_ENV=$1 mix compile || echo "Warning: project does not compile in $1; continuing." >&2
+}
+
+build_plts() {
+  MIX_ENV=dev mix dialyzer --plt || echo "Warning: Dialyzer PLT build failed; continuing." >&2
+}
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export PATH=/usr/local/bin:$PATH
+export MIX_OS_DEPS_COMPILE_PARTITION_COUNT=${MIX_OS_DEPS_COMPILE_PARTITION_COUNT:-$(nproc)}
+
+step "Erlang/OTP $otp_version" install_erlang
+step "Elixir $elixir_version" install_elixir
+step "Link tools" link_tools
+step "Hex and Rebar" install_build_tools
+step "Fetch dependencies" mix deps.get --check-locked
+step "Compile for test" compile test
+step "Compile for dev" compile dev
+# The slowest cold step, about 3 minutes. It keeps "mix quality" under 10 seconds.
+step "Dialyzer PLTs" build_plts
+echo "Setup finished in ${SECONDS}s"
